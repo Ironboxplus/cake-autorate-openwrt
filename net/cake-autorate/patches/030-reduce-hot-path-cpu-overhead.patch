@@ -1,0 +1,153 @@
+From: lynxthecat/cake-autorate (backported to v3.2.2)
+Subject: hot-path CPU reductions: skip unchanged shaper calls, simplify rolling window, reduce log formatting overhead
+
+Backports upstream PR #431 (commit 973b0fa2) and PR #433 (commits ecb46abf and
+7029b112, plus per-second log_datetime caching) onto pinned v3.2.2 while
+preserving v3.2.2's associative [dl]/[ul] arrays, set_shaper_rate() hook (used
+by nss-shaper.sh), and the exact 13-field SUMMARY log contract.
+
+Changes:
+  1. Guard hot-loop set_shaper_rate "dl"/"ul" calls so unchanged samples skip
+     function-frame setup and local allocations (PR #431).
+  2. Replace branchy ++/-- rolling-window delay updates with branchless delta
+     arithmetic (PR #433 / ecb46abf).
+  3. Cache formatted %(F-H:M:S)T per epoch second in log_msg(), drop redundant
+     local copies and intermediate `printf -v` buffers in log_msg() and the
+     hot LOAD/DATA/SUMMARY call sites (PR #433 / 7029b112).
+
+Drop this patch on the upstream bump that first ships PR #431 and PR #433.
+
+Upstream PRs:
+  https://github.com/lynxthecat/cake-autorate/pull/431
+  https://github.com/lynxthecat/cake-autorate/pull/433
+
+--- a/cake-autorate.sh
++++ b/cake-autorate.sh
+@@ -31,6 +31,8 @@
+ ## -1 signifies that the log file fd will not be used and
+ ## that the log file will be written to directly
+ log_fd=-1
++log_datetime=""
++log_datetime_epoch=""
+ exec {main_fd}<> <(:)
+ 
+ # process pids are stored below in the form
+@@ -148,41 +150,45 @@
+ {
+ 	# send logging message to terminal, log file fifo, log file and/or system logger
+ 
+-	local type=${1} msg=${2} instance_id=${instance_id:-"unknown"} log_timestamp=${EPOCHREALTIME}
++	local log_timestamp=${EPOCHREALTIME}
+ 
+-	case ${type} in
++	case ${1} in
+ 
+ 		DEBUG)
+ 			((debug == 0)) && return # skip over DEBUG messages where debug disabled
+ 			((log_DEBUG_messages_to_syslog && use_logger)) && \
+-				logger -t "cake-autorate.${instance_id}" "${type}: ${log_timestamp} ${msg}"
++				logger -t "cake-autorate.${instance_id:-unknown}" "${1}: ${log_timestamp} ${2}"
+ 			;;
+ 
+ 		ERROR)
+ 			((use_logger)) && \
+-				logger -t "cake-autorate.${instance_id}" "${type}: ${log_timestamp} ${msg}"
++				logger -t "cake-autorate.${instance_id:-unknown}" "${1}: ${log_timestamp} ${2}"
+ 			;;
+ 
+ 		SYSLOG)
+ 			((use_logger)) && \
+-				logger -t "cake-autorate.${instance_id}" "INFO: ${log_timestamp} ${msg}"
++				logger -t "cake-autorate.${instance_id:-unknown}" "INFO: ${log_timestamp} ${2}"
+ 			;;
+ 
+ 		*)
+ 			;;
+ 	esac
+ 
+-	printf -v msg '%s; %(%F-%H:%M:%S)T; %s; %s\n' "${type}" -1 "${log_timestamp}" "${msg}"
+-	((terminal)) && printf '%s' "${msg}"
++	if [[ ${log_timestamp%.*} != "${log_datetime_epoch:-}" ]]
++	then
++		printf -v log_datetime '%(%F-%H:%M:%S)T' "${log_timestamp%.*}"
++		log_datetime_epoch=${log_timestamp%.*}
++	fi
++	((terminal)) && printf '%s\n' "${1}; ${log_datetime}; ${log_timestamp}; ${2}"
+ 
+ 	# Output to the log file fifo if available (for rotation handling)
+ 	# else output directly to the log file
+ 	((log_to_file)) || return
+ 	if (( log_fd >= 0 ))
+ 	then
+-		printf '%s' "${msg}" >&"${log_fd}"
++		printf '%s\n' "${1}; ${log_datetime}; ${log_timestamp}; ${2}" >&"${log_fd}"
+ 	else
+-		printf '%s' "${msg}" >> "${log_file_path}"
++		printf '%s\n' "${1}; ${log_datetime}; ${log_timestamp}; ${2}" >> "${log_file_path}"
+ 	fi
+ }
+ 
+@@ -1188,8 +1194,7 @@
+ 
+ 				if ((output_load_stats))
+ 				then
+-					printf -v load_stats '%s; %s; %s; %s; %s' "${EPOCHREALTIME}" "${achieved_rate_kbps[dl]}" "${achieved_rate_kbps[ul]}" "${shaper_rate_kbps[dl]}" "${shaper_rate_kbps[ul]}"
+-					log_msg "LOAD" "${load_stats}"
++					log_msg "LOAD" "${EPOCHREALTIME}; ${achieved_rate_kbps[dl]}; ${achieved_rate_kbps[ul]}; ${shaper_rate_kbps[dl]}; ${shaper_rate_kbps[ul]}"
+ 				fi
+ 
+ 				if (( load_percent[dl] > high_load_thr_percent ))
+@@ -1400,21 +1405,17 @@
+ 
+ 				# Keep track of delays across detection window, detect any bufferbloat and determine load percentages
+ 				((
+-					dl_delays[delays_idx] && (sum_dl_delays--),
+-					dl_delays[delays_idx] = dl_owd_delta_us > compensated_owd_delta_thr_us[dl] ? 1 : 0,
+-					dl_delays[delays_idx] && (sum_dl_delays++),
+-
+-					sum_dl_owd_deltas_us -= dl_owd_deltas_us[delays_idx],
++					dl_delay = dl_owd_delta_us > compensated_owd_delta_thr_us[dl],
++					sum_dl_delays += dl_delay - dl_delays[delays_idx],
++					dl_delays[delays_idx] = dl_delay,
++					sum_dl_owd_deltas_us += dl_owd_delta_us - dl_owd_deltas_us[delays_idx],
+ 					dl_owd_deltas_us[delays_idx] = dl_owd_delta_us,
+-					sum_dl_owd_deltas_us += dl_owd_delta_us,
+-
+-					ul_delays[delays_idx] && (sum_ul_delays--),
+-					ul_delays[delays_idx] = ul_owd_delta_us > compensated_owd_delta_thr_us[ul] ? 1 : 0,
+-					ul_delays[delays_idx] && (sum_ul_delays++),
+ 
+-					sum_ul_owd_deltas_us -= ul_owd_deltas_us[delays_idx],
++					ul_delay = ul_owd_delta_us > compensated_owd_delta_thr_us[ul],
++					sum_ul_delays += ul_delay - ul_delays[delays_idx],
++					ul_delays[delays_idx] = ul_delay,
++					sum_ul_owd_deltas_us += ul_owd_delta_us - ul_owd_deltas_us[delays_idx],
+ 					ul_owd_deltas_us[delays_idx] = ul_owd_delta_us,
+-					sum_ul_owd_deltas_us += ul_owd_delta_us,
+ 
+ 					delays_idx=(delays_idx+1)%bufferbloat_detection_window,
+ 
+@@ -1510,19 +1511,17 @@
+ 					shaper_rate_kbps[ul] > max_shaper_rate_kbps[ul] && (shaper_rate_kbps[ul]=${max_shaper_rate_kbps[ul]})
+ 				))
+ 
+-				set_shaper_rate "dl"
+-				set_shaper_rate "ul"
++				(( shaper_rate_kbps[dl] != last_shaper_rate_kbps[dl] )) && set_shaper_rate "dl"
++				(( shaper_rate_kbps[ul] != last_shaper_rate_kbps[ul] )) && set_shaper_rate "ul"
+ 
+ 				if (( output_processing_stats ))
+ 				then
+-					printf -v processing_stats '%s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s' "${EPOCHREALTIME}" "${achieved_rate_kbps[dl]}" "${achieved_rate_kbps[ul]}" "${load_percent[dl]}" "${load_percent[ul]}" "${timestamp}" "${reflector}" "${seq}" "${dl_owd_baselines_us[${reflector}]}" "${dl_owd_us}" "${dl_owd_delta_ewmas_us[${reflector}]}" "${dl_owd_delta_us}" "${compensated_owd_delta_thr_us[dl]}" "${ul_owd_baselines_us[${reflector}]}" "${ul_owd_us}" "${ul_owd_delta_ewmas_us[${reflector}]}" "${ul_owd_delta_us}" "${compensated_owd_delta_thr_us[ul]}" "${sum_dl_delays}" "${avg_owd_delta_us[dl]}" "${compensated_avg_owd_delta_thr_us[dl]}" "${sum_ul_delays}" "${avg_owd_delta_us[ul]}" "${compensated_avg_owd_delta_thr_us[ul]}" "${load_condition[dl]}" "${load_condition[ul]}" "${shaper_rate_kbps[dl]}" "${shaper_rate_kbps[ul]}"
+-					log_msg "DATA" "${processing_stats}"
++					log_msg "DATA" "${EPOCHREALTIME}; ${achieved_rate_kbps[dl]}; ${achieved_rate_kbps[ul]}; ${load_percent[dl]}; ${load_percent[ul]}; ${timestamp}; ${reflector}; ${seq}; ${dl_owd_baselines_us[${reflector}]}; ${dl_owd_us}; ${dl_owd_delta_ewmas_us[${reflector}]}; ${dl_owd_delta_us}; ${compensated_owd_delta_thr_us[dl]}; ${ul_owd_baselines_us[${reflector}]}; ${ul_owd_us}; ${ul_owd_delta_ewmas_us[${reflector}]}; ${ul_owd_delta_us}; ${compensated_owd_delta_thr_us[ul]}; ${sum_dl_delays}; ${avg_owd_delta_us[dl]}; ${compensated_avg_owd_delta_thr_us[dl]}; ${sum_ul_delays}; ${avg_owd_delta_us[ul]}; ${compensated_avg_owd_delta_thr_us[ul]}; ${load_condition[dl]}; ${load_condition[ul]}; ${shaper_rate_kbps[dl]}; ${shaper_rate_kbps[ul]}"
+ 				fi
+ 
+ 				if (( output_summary_stats ))
+ 				then
+-					printf -v summary_stats '%s; %s; %s; %s; %s; %s; %s; %s; %s; %s' "${achieved_rate_kbps[dl]}" "${achieved_rate_kbps[ul]}" "${sum_dl_delays}" "${sum_ul_delays}" "${avg_owd_delta_us[dl]}" "${avg_owd_delta_us[ul]}" "${load_condition[dl]}" "${load_condition[ul]}" "${shaper_rate_kbps[dl]}" "${shaper_rate_kbps[ul]}"
+-					log_msg "SUMMARY" "${summary_stats}"
++					log_msg "SUMMARY" "${achieved_rate_kbps[dl]}; ${achieved_rate_kbps[ul]}; ${sum_dl_delays}; ${sum_ul_delays}; ${avg_owd_delta_us[dl]}; ${avg_owd_delta_us[ul]}; ${load_condition[dl]}; ${load_condition[ul]}; ${shaper_rate_kbps[dl]}; ${shaper_rate_kbps[ul]}"
+ 				fi
+ 
+ 				# If base rate is sustained, increment sustained base rate timer (and break out of processing loop if enough time passes)
