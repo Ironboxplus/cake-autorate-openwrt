@@ -211,7 +211,7 @@ parsers):
   `intercept_stderr()`, which answers every stderr line with `kill $$` (procd
   does respawn — the router logs a crash loop). So **anything read off that pipe
   must be validated before it is used in arithmetic.**
-- **We carry two upstream patches, and both are temporary.** They are the two
+- **We carry three upstream patches, all temporary.** The first two are the two
   halves of the above, each gating the fields its arm does arithmetic on:
   `patches/010-reject-malformed-fping-samples.patch` (pinger arm; reported as
   `printf: bytes: invalid number` then a clean exit) and
@@ -219,9 +219,13 @@ parsers):
   as `((: 390[1786630033.55848]: arithmetic syntax error` then a crash loop —
   seven of them in three hours, on both the dl and the ul field, which is why
   the gate checks both).
-  Neither fixes the interleaving — they stop it being fatal. Upstream fixed a
-  sibling of the first in PR #392, merged to master but **in no release**
-  (no tag ships it as of the pinned one); the SARS arm is unfixed even on
+  `patches/030-reduce-hot-path-cpu-overhead.patch` backports upstream PRs #431
+  and #433 (skip unchanged shaper updates, collapse rolling-window arithmetic,
+  and cache `log_msg()` formatted timestamps per epoch second) onto the pinned
+  release.
+  Neither `010` nor `020` fixes the interleaving — they stop it being fatal. Upstream fixed a
+  sibling of the first in PR #392 and merged PR #431/#433 to master, but **in no release**
+  (no tag ships them as of the pinned one); the SARS arm is unfixed even on
   master at 3.3.0-PRERELEASE. Drop each patch on the upstream bump that first
   ships a fix for it — `tests/regression/test-fping-sample-gate.sh` and
   `tests/regression/test-sars-record-gate.sh` both fail the moment `PKG_VERSION`

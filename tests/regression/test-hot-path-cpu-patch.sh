@@ -112,11 +112,29 @@ f2=$(awk -F'; ' 'NR==1 { print $2 }' "$log_file_path")
 # Cache populated and matches field 2
 [ -n "$log_datetime_epoch" ] && [ "$log_datetime" = "$f2" ]
 
-# Calling again in the same epoch second reuses cache; different epoch refreshes it
+# Cache hit: when epoch second matches EPOCHREALTIME, cached log_datetime is reused
+now_epoch=${EPOCHREALTIME%.*}
+log_datetime_epoch=$now_epoch
+log_datetime="CACHED_HIT"
+log_msg "LOAD" "${now_epoch}.500000; 100; 200; 50000; 50000"
+# Guard against rare 1-second boundary rollover during the 2 lines above
+if [ "$log_datetime_epoch" = "$now_epoch" ]; then
+	grep -q "^LOAD; CACHED_HIT; " "$log_file_path"
+fi
+
+# Cache miss: different epoch second refreshes cached datetime
 log_datetime_epoch="1700000000"
 log_datetime="STALE"
 log_msg "LOAD" "1700000001.500000; 100; 200; 50000; 50000"
 [ "$log_datetime" != "STALE" ]
+
+# ERROR/SYSLOG path stays nounset-clean when instance_id is unset
+unset instance_id
+logger() { :; }
+use_logger=1
+log_msg "ERROR" "probe error path"
+log_msg "SYSLOG" "probe syslog path"
+grep -q "^ERROR; .*probe error path$" "$log_file_path"
 EOF
 
 if bash -n "$work/test_log.bash" && bash "$work/test_log.bash" "$work/out.log"; then
